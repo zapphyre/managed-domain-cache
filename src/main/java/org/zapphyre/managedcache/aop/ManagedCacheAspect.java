@@ -22,6 +22,8 @@ import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static java.util.Optional.ofNullable;
+
 @Slf4j
 @Aspect
 @Component
@@ -86,23 +88,33 @@ public class ManagedCacheAspect {
 
         Object result = execution.get();
 
-        if (result != null) {
-            if (result instanceof Collection) {
-                Collection<?> collection = (Collection<?>) result;
-                if (!collection.isEmpty()) {
-                    Class<?> elementType = collection.iterator().next().getClass();
-                    if (entityType.isAssignableFrom(elementType) && segmentRegistry.isCacheable(elementType, segment)) {
-                        cache.put(key, result);
-                        log.debug("Cached collection [{}:{}] in segment '{}'", cache.getName(), key, segment);
-                    }
-                }
-            } else if (entityType.isAssignableFrom(result.getClass()) && segmentRegistry.isCacheable(result.getClass(), segment)) {
-                cache.put(key, result);
-                log.debug("Cached single result [{}:{}] in segment '{}'", cache.getName(), key, segment);
-            }
-        }
+        ofNullable(result)
+                .filter(value -> isCacheableResult(value, entityType, segment))
+                .ifPresent(value -> {
+                    cache.put(key, value);
+                    log.debug("Cached {} [{}:{}] in segment '{}'",
+                            value instanceof Collection<?> ? "collection" : "single result",
+                            cache.getName(), key, segment);
+                });
 
         return result;
+    }
+
+    private boolean isCacheableResult(Object result, Class<?> entityType, String segment) {
+        return switch (result) {
+            case Collection<?> collection -> collection.stream()
+                    .filter(Objects::nonNull)
+                    .findFirst()
+                    .map(Object::getClass)
+                    .map(elementType -> isCacheableType(elementType, entityType, segment))
+                    .orElse(true);
+            case Object single -> isCacheableType(single.getClass(), entityType, segment);
+        };
+    }
+
+    private boolean isCacheableType(Class<?> runtimeType, Class<?> declaredEntityType, String segment) {
+        return declaredEntityType.isAssignableFrom(runtimeType)
+                && segmentRegistry.isCacheable(runtimeType, segment);
     }
 
     // ============================================================
@@ -125,7 +137,7 @@ public class ManagedCacheAspect {
         String segment = cfg.segment();
 
         // Determine the entity type to evict
-        Class<?> entityType = determineEvictType(cfg, result, args, segment);
+        Class<?> entityType = determineEvictType(cfg, method, result, args, segment);
         if (entityType == null) {
             log.debug("No cacheable entity found for eviction in segment '{}'", segment);
             return;
@@ -141,6 +153,7 @@ public class ManagedCacheAspect {
     }
 
     private Class<?> determineEvictType(DomainCacheEvict cfg,
+                                        Method method,
                                         Object result,
                                         Object[] args,
                                         String segment) {
@@ -161,6 +174,12 @@ public class ManagedCacheAspect {
             if (type != null && segmentRegistry.isCacheable(type, segment)) {
                 return type;
             }
+        }
+
+        // 4. Fallback to declared method return entity type (e.g. empty collection return)
+        Class<?> fromMethod = resolveEntityType(method);
+        if (fromMethod != null && segmentRegistry.isCacheable(fromMethod, segment)) {
+            return fromMethod;
         }
 
         return null;
@@ -216,11 +235,15 @@ public class ManagedCacheAspect {
     }
 
     private Class<?> extractEntityType(Object source) {
-        if (source == null) return null;
-        if (source instanceof Collection<?> col && !col.isEmpty()) {
-            return col.iterator().next().getClass();
-        }
-        return source.getClass();
+        return switch (source) {
+            case null -> null;
+            case Collection<?> col -> col.stream()
+                    .filter(Objects::nonNull)
+                    .findFirst()
+                    .map(Object::getClass)
+                    .orElse(null);
+            case Object single -> single.getClass();
+        };
     }
 
     private Object generateKey(String expression,
